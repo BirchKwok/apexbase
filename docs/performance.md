@@ -143,6 +143,42 @@ The release-scale harness (not part of the 1M public scoreboard) records:
 The last row is a known performance follow-up rather than a regression in the
 release gate.
 
+### Memory (RSS) comparison
+
+Since v2.1.2 the public benchmark also measures resident memory against
+SQLite and DuckDB. Latency tables cannot show the memory an engine keeps
+resident, and measuring several engines in one process lets one engine's
+allocator and caches inflate another's number, so each (engine, workload) pair
+runs in a fresh subprocess:
+
+- Baseline RSS is taken after data generation and all setup (table creation,
+  row preparation, query prebuild).
+- A psutil sampler thread records peak RSS every ~25 ms around only the
+  measured step; `peak_delta_mb` and `retained_delta_mb` are peak/after minus
+  baseline, and `db_bytes` is the on-disk size after the engine was closed.
+- Query workloads commit/flush/close, reopen, then measure the query plus full
+  result materialization.
+
+The retained 1M-row run (`local-perf-results/v212-release/public_bench.json`)
+records:
+
+| Workload | ApexBase peak | SQLite peak | DuckDB peak |
+| --- | ---: | ---: | ---: |
+| Load (1M rows) | ~42 MB | ~2 MB | ~77 MB |
+| `GROUP BY city` | ~13 MB | <1 MB | ~12 MB |
+| `ORDER BY score DESC LIMIT 100` | ~15 MB | <1 MB | ~22 MB |
+| Full materialization | ~671 MB | ~270 MB | ~273 MB |
+
+The load figure is the v2.1.2 bulk-write change: large `store()` payloads are
+written in bounded, self-flushing batches, so peak RSS tracks the batch size
+instead of the whole payload (the public timing run's `Bulk Insert` RSS delta
+dropped from ~213 MB to ~49 MB, and the load takes ~161 ms instead of ~243 ms). ApexBase's load peak is lower than DuckDB's
+on the same shape, but SQLite remains the lowest-memory engine; full
+materialization is ApexBase's largest memory gap because the Python result is
+materialized as dicts for all 1M rows. The comparison is informational and not
+a pass/fail gate: the timing gate skips it because each engine runs in its own
+subprocess.
+
 ## Reproduce
 
 Run the same default public profile:
@@ -151,6 +187,10 @@ Run the same default public profile:
 python benchmarks/bench_vs_sqlite_duckdb.py \
   --output benchmarks/results/public.json
 ```
+
+The RSS comparison above runs as part of that command. Use
+`--skip-memory-comparison` to omit it (one subprocess per engine and workload),
+for example in a timing-only run.
 
 Use `--skip-vector` for a tabular-only run or `--skip-quantized-vector` to keep
 exact-vector metrics while omitting the compressed module. The unified command

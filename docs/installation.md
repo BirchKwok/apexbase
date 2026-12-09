@@ -14,8 +14,9 @@ database, and run SQL in your own process; the embedded API needs no server.
 | Source build | Rust stable, `maturin`, and `protoc` for the `server` and `flight` features |
 | Runtime dependencies | `numpy`, `pandas`, `polars`, and `pyarrow` are installed with the package |
 
-Prebuilt wheels are published for Linux, macOS, and Windows on supported Python
-versions; source builds cover other architectures.
+Prebuilt wheels are published for Linux (x86_64 and aarch64), macOS (arm64),
+and Windows (x86_64) on supported Python versions; source builds cover other
+architectures.
 
 ## Install From PyPI
 
@@ -58,7 +59,7 @@ For the storage model, see [Core Concepts](concepts.md).
 python -m pip install --upgrade apexbase
 ```
 
-v2.1.1 is the current release on the V5 GA line (a drop-in upgrade from
+v2.1.2 is the current release on the V5 GA line (a drop-in upgrade from
 2.0.x: the on-disk format and SQL surface are unchanged):
 
 - V4 files open unchanged. No migration step or table rewrite is required; a

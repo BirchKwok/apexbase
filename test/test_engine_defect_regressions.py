@@ -1183,3 +1183,127 @@ class TestFilesystemAliasesShareOneStorage:
         # root, so tables land alongside the file even after the CWD changed.
         assert (one / "t.apex").exists()
         assert not (two / "t.apex").exists()
+
+
+class TestLargeStoreChunking:
+    """A huge store payload must not hold a whole-table buffer resident.
+
+    The single-call path materialized one Arrow table plus one storage buffer:
+    a 1M-row store peaked at ~200 MB and kept it. Large payloads are sliced and
+    flushed per batch, so peak/retained RSS follows the batch size.
+    """
+
+    def _client(self, tmp_path, name="db"):
+        from apexbase import ApexClient
+
+        return ApexClient(str(tmp_path / name), drop_if_exists=True)
+
+    def test_large_columnar_store_keeps_rows_and_bounds_buffers(self, tmp_path):
+        rows = 300_000
+        client = self._client(tmp_path)
+        try:
+            client.create_table("t", {"a": "int64"})
+            client.use_table("t")
+            client.store({"a": list(range(rows))})
+            assert client.count_rows() == rows
+            values = client.execute("SELECT a FROM t ORDER BY a").to_dict()
+            assert [row["a"] for row in values] == list(range(rows))
+            # Chunked store flushes each batch; no payload-sized memtable remains.
+            assert client.estimate_memory_bytes() < 16 * 1024 * 1024
+        finally:
+            client.close()
+
+    def test_large_list_of_dicts_store_keeps_rows(self, tmp_path):
+        rows = 120_000
+        client = self._client(tmp_path)
+        try:
+            client.create_table("t", {"a": "int64"})
+            client.use_table("t")
+            client.store([{"a": value} for value in range(rows)])
+            assert client.count_rows() == rows
+            last = client.execute(f"SELECT a FROM t WHERE a = {rows - 1}").to_dict()
+            assert last == [{"a": rows - 1}]
+        finally:
+            client.close()
+
+    def test_large_arrow_table_store_keeps_rows(self, tmp_path):
+        try:
+            import pyarrow as pa
+        except ImportError:
+            return
+        rows = 120_000
+        client = self._client(tmp_path)
+        try:
+            client.create_table("t", {"a": "int64"})
+            client.use_table("t")
+            table = pa.table({"a": pa.array(range(rows), type=pa.int64())})
+            client.store(table)
+            assert client.count_rows() == rows
+        finally:
+            client.close()
+
+    def test_large_numpy_columnar_store_keeps_rows(self, tmp_path):
+        import numpy as np
+
+        rows = 140_000
+        client = self._client(tmp_path)
+        try:
+            client.create_table("t", {"a": "int64"})
+            client.use_table("t")
+            client.store({"a": np.arange(rows, dtype=np.int64)})
+            assert client.count_rows() == rows
+            first = client.execute("SELECT a FROM t WHERE a = 0").to_dict()
+            last = client.execute(f"SELECT a FROM t WHERE a = {rows - 1}").to_dict()
+            assert first == [{"a": 0}]
+            assert last == [{"a": rows - 1}]
+        finally:
+            client.close()
+
+    def test_large_store_keeps_column_statistics_sidecar(self, tmp_path):
+        # A bulk load appends in several batches; the table must still own the
+        # column-statistics sidecar that keeps aggregates (and the sparse-delete
+        # correction) off the full-scan fallback afterwards. The 66,000-row case
+        # has a tiny trailing batch that must be folded into the previous one.
+        for rows in (150_000, 66_000):
+            client = self._client(tmp_path, name=f"db{rows}")
+            try:
+                client.create_table("t", {"a": "int64"})
+                client.use_table("t")
+                client.store({"a": list(range(rows))})
+                assert client.count_rows() == rows
+                sidecar = tmp_path / f"db{rows}" / "t.apex.stats"
+                assert sidecar.exists(), rows
+                assert sidecar.stat().st_size > 0
+            finally:
+                client.close()
+
+    def test_large_store_with_buffered_writes_keeps_every_row(self, tmp_path):
+        rows = 140_000
+        client = self._client(tmp_path)
+        try:
+            client.create_table("t", {"a": "int64"})
+            client.use_table("t")
+            client.begin_buffered_writes()
+            client.store({"a": list(range(rows))})
+            client.flush_buffered_writes()
+            assert client.count_rows() == rows
+        finally:
+            client.close()
+
+    def test_medium_store_below_chunk_threshold_keeps_rows(self, tmp_path):
+        # The single-payload path stays in place for payloads at or below the
+        # chunk threshold; the boundary itself must not drop or duplicate rows.
+        from apexbase.client import _STORE_CHUNK_ROWS
+
+        rows = _STORE_CHUNK_ROWS
+        client = self._client(tmp_path)
+        try:
+            client.create_table("t", {"a": "int64"})
+            client.use_table("t")
+            client.store({"a": list(range(rows))})
+            assert client.count_rows() == rows
+            client.store({"a": list(range(rows, rows + 1))})
+            assert client.count_rows() == rows + 1
+        finally:
+            client.close()
+

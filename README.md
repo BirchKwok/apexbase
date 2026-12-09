@@ -6,7 +6,7 @@
   <a href="https://pypi.org/project/apexbase/"><img alt="PyPI" src="https://img.shields.io/pypi/v/apexbase?logo=pypi&logoColor=white&label=PyPI"></a>
   <a href="https://pypi.org/project/apexbase/"><img alt="Python versions" src="https://img.shields.io/pypi/pyversions/apexbase"></a>
   <a href="https://pypi.org/project/apexbase/"><img alt="Downloads" src="https://img.shields.io/pypi/dm/apexbase?label=downloads%2Fmonth"></a>
-  <a href="https://github.com/BirchKwok/ApexBase/releases/tag/v2.1.1"><img alt="Release" src="https://img.shields.io/github/v/release/BirchKwok/ApexBase?label=release"></a>
+  <a href="https://github.com/BirchKwok/ApexBase/releases/tag/v2.1.2"><img alt="Release" src="https://img.shields.io/github/v/release/BirchKwok/ApexBase?label=release"></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
   <a href="https://birchkwok.github.io/apexbase/"><img alt="Docs" src="https://img.shields.io/badge/docs-birchkwok.github.io-00897b"></a>
 </p>
@@ -22,14 +22,13 @@ No database server. No separate search or vector service. Python, PostgreSQL Wir
 
 </div>
 
-> **v2.1.1 fixes how the embedded engine identifies a database directory.** On
-> the V5 GA line, the
-> process-wide storage registry is now keyed by the directory's filesystem
-> identity, so relative paths, `..`, `~`, symlink aliases and macOS
-> `/tmp` vs `/private/tmp` all open the same storage instead of silently
-> creating a second one. It also keeps the v2.1.0 correctness fixes for vector
-> writes, `DROP TABLE` cleanup and multi-table re-creation. The on-disk format is
-> unchanged: a drop-in upgrade from 2.0.x. Read the
+> **v2.1.2 lowers bulk-write memory and reports memory against SQLite and
+> DuckDB.** A 1M-row `store()` now peaks at about 50 MB instead of ~200 MB
+> because large payloads are written in bounded, self-flushing batches; the
+> public benchmark gained an engine-isolated RSS comparison section. Linux
+> aarch64 (manylinux2014) wheels are built for CPython 3.9-3.13. All of that on
+> the V5 GA line with the format/API unchanged: a drop-in upgrade from 2.0.x.
+> Read the
 > [release notes](https://birchkwok.github.io/apexbase/latest/release-notes/).
 
 ## Why ApexBase

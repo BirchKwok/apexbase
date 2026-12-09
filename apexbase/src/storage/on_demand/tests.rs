@@ -1181,8 +1181,9 @@ fn test_v4_append_row_group() {
         .append_row_group(&new_ids, &new_columns, &new_nulls)
         .unwrap();
 
-    // Appends invalidate the old sidecar instead of synchronously rebuilding
-    // it on the write hot path. The first scalar scan recreates current stats.
+    // Small appends invalidate the old sidecar instead of synchronously
+    // rebuilding it on the write hot path (large appends merge it instead).
+    // The first scalar scan recreates current stats.
     let stats_path = PathBuf::from(format!("{}.stats", path.display()));
     assert!(!stats_path.exists());
     let stats_storage = OnDemandStorage::open(&path).unwrap();
@@ -1212,6 +1213,98 @@ fn test_v4_append_row_group() {
     let storage2 = OnDemandStorage::open(&path).unwrap();
     storage2.open_v4_data().unwrap();
     assert_eq!(storage2.ids.read().len(), 6);
+}
+
+#[test]
+fn test_large_append_merges_column_stats_sidecar() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("test_v4_append_stats.apex");
+    let stats_path = PathBuf::from(format!("{}.stats", path.display()));
+
+    let storage = OnDemandStorage::create(&path).unwrap();
+    let mut int_cols = HashMap::new();
+    int_cols.insert("val".to_string(), (0..5_000i64).collect::<Vec<i64>>());
+    storage
+        .insert_typed(
+            int_cols,
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+        )
+        .unwrap();
+    storage.save_v4().unwrap();
+    assert!(stats_path.exists(), "a full write publishes the sidecar");
+
+    // A batch at the merge threshold is additive: the append must keep stats
+    // that describe the whole table instead of dropping the sidecar.
+    let appended: Vec<i64> = (5_000..10_000i64).collect();
+    let ids: Vec<u64> = (5_001..10_001u64).collect();
+    let schema = storage.schema.read();
+    let col_count = schema.column_count();
+    let mut new_columns: Vec<ColumnData> = Vec::new();
+    for (name, col_type) in &schema.columns {
+        if name == "_id" {
+            new_columns.push(ColumnData::Int64(ids.iter().map(|&id| id as i64).collect()));
+        } else {
+            match col_type {
+                ColumnType::Int64 => new_columns.push(ColumnData::Int64(appended.clone())),
+                _ => new_columns.push(ColumnData::new(*col_type)),
+            }
+        }
+    }
+    drop(schema);
+    let nulls: Vec<Vec<u8>> = vec![Vec::new(); col_count];
+    storage
+        .append_row_group(&ids, &new_columns, &nulls)
+        .unwrap();
+
+    assert!(
+        stats_path.exists(),
+        "a large append must keep the column-statistics sidecar"
+    );
+    let stats = storage.try_read_col_stats_sidecar().unwrap();
+    let (count, sum, min, max, is_int) = stats["val"];
+    assert_eq!(count, 10_000);
+    assert_eq!(sum, (0..10_000i64).sum::<i64>() as f64);
+    assert_eq!(min, 0.0);
+    assert_eq!(max, 9_999.0);
+    assert!(is_int);
+    drop(storage);
+
+    // The merged sidecar must agree with the table through the aggregate path.
+    let reopened = OnDemandStorage::open(&path).unwrap();
+    let agg = reopened
+        .execute_simple_agg(&["val"])
+        .unwrap()
+        .unwrap();
+    assert_eq!(agg[0].0, 10_000);
+    assert_eq!(agg[0].1, (0..10_000i64).sum::<i64>() as f64);
+
+    // Small appends keep the drop-only behaviour: the next scalar aggregate
+    // rebuilds the sidecar from the table instead of paying for a rewrite.
+    let small_ids = vec![10_001u64];
+    let small_schema = reopened.schema.read();
+    let mut small_columns: Vec<ColumnData> = Vec::new();
+    for (name, col_type) in &small_schema.columns {
+        if name == "_id" {
+            small_columns.push(ColumnData::Int64(vec![10_001]));
+        } else {
+            match col_type {
+                ColumnType::Int64 => small_columns.push(ColumnData::Int64(vec![10_000])),
+                _ => small_columns.push(ColumnData::new(*col_type)),
+            }
+        }
+    }
+    drop(small_schema);
+    let small_nulls: Vec<Vec<u8>> = vec![Vec::new(); col_count];
+    reopened
+        .append_row_group(&small_ids, &small_columns, &small_nulls)
+        .unwrap();
+    assert!(
+        !stats_path.exists(),
+        "point inserts must not rewrite the sidecar"
+    );
 }
 
 #[test]

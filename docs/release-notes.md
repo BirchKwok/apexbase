@@ -3,6 +3,72 @@
 This page summarizes the changes introduced in each ApexBase release, grouped by functional area.
 
 
+## [v2.1.2](https://github.com/BirchKwok/ApexBase/releases/tag/v2.1.2)
+*2026-12-09*
+
+[Compare with v2.1.1](https://github.com/BirchKwok/ApexBase/compare/v2.1.1...v2.1.2)
+
+> **Bounded bulk-write memory, memory measured against SQLite/DuckDB, and
+> Linux aarch64 wheels.** Large `store()` payloads are now written in bounded
+> batches that flush themselves, so a 1M-row load peaks near 50 MB instead of
+> ~200 MB. The public benchmark gained an engine-isolated RSS comparison, and
+> the release workflow now builds native manylinux2014 aarch64 wheels for
+> CPython 3.9-3.13. The on-disk format, SQL surface and Python API are
+> unchanged: a drop-in upgrade from 2.1.x and 2.0.x.
+
+### Highlights
+
+- **Bulk writes keep peak RSS bounded.** `ApexClient.store()` slices payloads
+  above 131,072 rows into bounded batches, flushes each batch, and never builds
+  the whole payload into one Arrow table plus one storage buffer. The same
+  chunked path handles columnar dicts, list-of-rows, pandas, Polars and Arrow
+  inputs. 131,072 is the largest adaptive row-group size, so the on-disk
+  row-group layout matches a single-shot write for every table shape. A tiny
+  trailing batch is folded into the batch before it so the load also keeps the
+  column-statistics sidecar: aggregates (including the sparse-delete
+  correction) stay on the statistics fast path instead of falling back to a
+  scan, and the sidecar is merged (not dropped) across the large appends.
+  Explicit transactions and buffered-write mode deliberately keep their
+  existing single-write path.
+- **The public benchmark reports engine-isolated RSS.** For load, GROUP BY,
+  TopK and full materialization, one fresh subprocess per (engine, workload)
+  measures peak/retained RSS and on-disk size for ApexBase, SQLite and DuckDB.
+  The new section prints per-workload peak deltas, the Apex/Best ratio and a
+  memory scoreboard, and its JSON is stored under `memory_comparison` beside
+  the timing tables. On the retained 1M-row run ApexBase's load peaks at
+  ~42 MB against DuckDB's ~77 MB and SQLite's ~2 MB; GROUP BY and TopK peak at
+  ~13 MB and ~15 MB, and full materialization is where ApexBase still costs
+  more (~671 MB vs ~270 MB for SQLite/DuckDB). The scoreboard therefore reports
+  ApexBase trailing on all four shapes: SQLite remains the lowest-memory
+  engine, while ApexBase's bulk insert RSS delta dropped from ~213 MB to
+  ~49 MB and its bulk-insert time from ~243 ms to ~161 ms.
+- **Linux aarch64 wheels.** The release workflow builds manylinux2014 aarch64
+  wheels for CPython 3.9-3.13 on a native arm64 runner, verifies that every
+  archive contains an AArch64 ELF extension, installs one wheel and runs the
+  native storage smoke test, then publishes the wheels with the x86_64, macOS
+  and Windows wheels. Publication waits for this job like the other artifacts.
+
+### Verification
+
+- New tests cover chunked `store()` for columnar dicts, list-of-dicts and Arrow
+  tables, the isolated memory worker end-to-end, the public benchmark's
+  comparison helper and verdicts, the timing gate's memory-comparison opt-out,
+  and the aarch64 wheel job's runner, interpreters, ELF checks, smoke test and
+  publication gate.
+- Full Python and Rust suites pass; the public benchmark still wins all 105
+  tabular metrics, all 6 exact-vector rows and all 6 shared quantized-codec
+  rows, and the same-machine base/current performance gate passes in full mode
+  (1,000,000 rows).
+
+### Upgrade notes
+
+- `python -m pip install --upgrade apexbase`; the on-disk format is unchanged,
+  so no migration or rewrite is required.
+- Linux aarch64 installs now resolve to the new manylinux2014 wheels; x86_64,
+  macOS and Windows wheel selection is unchanged.
+- The maintained public performance baseline remains the v2.0.0 snapshot; the
+  same-machine base/current gate is the release performance authority.
+
 ## [v2.1.1](https://github.com/BirchKwok/ApexBase/releases/tag/v2.1.1)
 *2026-11-07*
 

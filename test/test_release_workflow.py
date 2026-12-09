@@ -31,9 +31,65 @@ def test_package_publication_waits_for_all_tests_and_artifacts():
         "test",
         "rust-test",
         "build-wheels-linux",
+        "build-wheels-linux-aarch64",
         "build-wheels",
         "build-sdist",
     }
+
+
+def test_aarch64_wheels_run_on_a_native_arm_runner_for_every_supported_python():
+    block = _job_block("build-wheels-linux-aarch64")
+    assert "runs-on: ubuntu-24.04-arm" in block
+    assert "manylinux: 2014" in block
+    # Native arm64 container build: no cross target, so no QEMU/cross toolchain.
+    assert "target: aarch64-unknown-linux-gnu" not in block
+    for version in ("39", "310", "311", "312", "313"):
+        assert f"/opt/python/cp{version}-cp{version}/bin/python" in block
+    assert "uses: actions/setup-python@v5" in block
+    assert "name: wheels-manylinux-aarch64" in block
+    assert "dist/*.whl" in block
+    # Wheels are built only after the same test jobs that gate the other wheels.
+    assert _job_needs("build-wheels-linux-aarch64") == {
+        "resolve-release",
+        "test",
+        "rust-test",
+    }
+
+
+def test_aarch64_wheels_are_elf_verified_and_smoke_tested():
+    block = _job_block("build-wheels-linux-aarch64")
+
+    verify = re.search(
+        r"(?ms)^    - name: Verify aarch64 wheel archives\n"
+        r"(?P<body>.*?)(?=^    - name: |\Z)",
+        block,
+    )
+    assert verify is not None
+    verify_body = verify.group("body")
+    # One wheel per supported Python tag, tagged manylinux, AArch64 ELF only.
+    assert 'f"-{candidate}-" in name' in verify_body
+    assert "manylinux" in verify_body
+    assert "0xB7" in verify_body
+    assert "struct.unpack_from" in verify_body
+
+    smoke = re.search(
+        r"(?ms)^    - name: Smoke test the aarch64 wheel\n"
+        r"(?P<body>.*?)(?=^    - name: |\Z)",
+        block,
+    )
+    assert smoke is not None
+    smoke_body = smoke.group("body")
+    assert "pip install --no-deps" in smoke_body
+    assert "from apexbase._core import ApexStorage" in smoke_body
+    assert 'platform.machine() != "aarch64"' in smoke_body
+
+
+def test_rust_test_matrix_pins_the_linux_image_that_ships_its_apt_dependency():
+    # ubuntu-latest moved to 26.04, which no longer packages
+    # protobuf-compiler; the Rust test job must use an image that still does.
+    block = _job_block("rust-test")
+    assert "os: [ubuntu-24.04, windows-latest, macos-latest]" in block
+    assert "protobuf-compiler" in block
 
 
 def test_release_workflow_runs_every_rust_test_even_for_manual_dispatch():
@@ -54,6 +110,9 @@ def test_release_workflow_does_not_filter_or_silently_skip_python_tests():
         "duckdb==1.1.3",
         "pylance==0.32.0",
         "sqliteai-vector==1.0.0",
+        # bench_memory_engines.py samples RSS with psutil inside child
+        # interpreters, so the test job must install it.
+        "psutil==7.1.3",
     ):
         assert dependency in block
     assert '"apsw==3.50.1.0"' in block

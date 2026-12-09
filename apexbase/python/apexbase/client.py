@@ -152,6 +152,16 @@ def _us_to_timedelta(value):
 _NULL_CONTEXT = contextlib.nullcontext()
 _HOT_CACHE_MISS = object()
 
+# Maximum rows per internal bulk-store batch. A single huge payload is
+# sliced so peak RSS tracks the batch, not the payload.
+_STORE_CHUNK_ROWS = 131_072
+# A trailing batch smaller than this is folded into the batch before it: a
+# large append keeps the table's column-statistics sidecar alive only when the
+# batch is big enough (Rust `STATS_MERGE_MIN_ROWS`), and a tiny tail batch would
+# drop the statistics a bulk load just established. Keep this equal to the Rust
+# constant.
+_STORE_TAIL_MIN_ROWS = 4_096
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Auto Scheduler - Initialize scheduler lazily for parallel query execution
 # ─────────────────────────────────────────────────────────────────────────────
@@ -2964,6 +2974,14 @@ class ApexClient:
         or pandas / polars / pyarrow tabular objects. Uses scalar fast paths and
         optional client-side buffering when applicable.
 
+        Payloads larger than 131,072 rows are written in bounded batches and
+        flushed per batch, so peak RSS follows the batch size instead of the
+        whole payload. 131,072 is the largest adaptive row-group size and a
+        multiple of every other one, so the on-disk row-group layout matches a
+        single-shot write for every table shape. Explicit transactions and
+        buffered-write mode keep the single-write behaviour (their write
+        ordering is left unchanged).
+
         Args:
             data: Row(s) or tabular data to append.
 
@@ -2976,6 +2994,41 @@ class ApexClient:
         """
         self._check_connection()
         self._ensure_table_selected()
+        rows = self._bulk_store_rows(data)
+        if (
+            rows is not None
+            and rows > _STORE_CHUNK_ROWS
+            and not getattr(self, '_in_txn', False)
+            and not getattr(self, '_buffered_writes_enabled', False)
+        ):
+            # One huge payload used to materialize a single Arrow table and one
+            # storage buffer: a 1M-row store peaked at ~200 MB and kept it
+            # resident. Slice the payload into bounded batches and flush each
+            # batch so peak/retained RSS tracks the batch size instead. Explicit
+            # transactions and buffered-write mode keep their single-write path.
+            batches = []
+            remaining = rows
+            while remaining:
+                take = min(_STORE_CHUNK_ROWS, remaining)
+                batches.append(take)
+                remaining -= take
+            # A tiny tail batch would make the storage drop the table's
+            # column-statistics sidecar that the earlier batches merged; fold it
+            # into the previous batch instead (peak RSS still tracks the batch).
+            if len(batches) > 1 and batches[-1] < _STORE_TAIL_MIN_ROWS:
+                batches[-2] += batches[-1]
+                batches.pop()
+            start = 0
+            for size in batches:
+                stop = start + size
+                self._store_payload(self._bulk_store_slice(data, start, stop))
+                self.flush()
+                start = stop
+            return
+        self._store_payload(data)
+
+    def _store_payload(self, data) -> None:
+        """Store one bounded payload (internal)."""
         # V5 S4: encode extension values through the registered codecs before
         # any fast path sees them (the storage layer keeps bytes only).
         data = self._encode_extension_data(data)
@@ -2994,6 +3047,61 @@ class ApexClient:
                     if self._store_scalar_fast_unlocked(data):
                         return
             self._store_impl(data)
+
+    def _bulk_store_rows(self, data):
+        """Return the row count of a bulk payload, or None when not bulk.
+
+        Only payload shapes that ``_store_impl`` accepts are considered, and a
+        single-row mapping (all scalar values) deliberately returns None so the
+        scalar fast path stays untouched.
+        """
+        if isinstance(data, dict):
+            if not self._is_columnar_dict(data):
+                return None
+            for values in data.values():
+                try:
+                    return len(values)
+                except TypeError:
+                    return None
+            return None
+        if isinstance(data, list):
+            return len(data)
+        module = type(data).__module__
+        if module.startswith("pyarrow"):
+            pa_mod = _ensure_pyarrow()
+            if isinstance(data, pa_mod.Table):
+                return data.num_rows
+            return None
+        if module.startswith("pandas"):
+            if not PANDAS_AVAILABLE:
+                return None
+            pd_mod = _ensure_pandas()
+            if isinstance(data, pd_mod.DataFrame):
+                return len(data)
+            return None
+        if module.startswith("polars"):
+            if not POLARS_AVAILABLE:
+                return None
+            _ensure_polars()
+            if hasattr(data, "height"):
+                return int(data.height)
+            return None
+        return None
+
+    def _bulk_store_slice(self, data, start, stop):
+        """Return ``data`` restricted to rows ``[start, stop)`` (same shape)."""
+        if isinstance(data, dict):
+            return {name: values[start:stop] for name, values in data.items()}
+        if isinstance(data, list):
+            return data[start:stop]
+        module = type(data).__module__
+        if module.startswith("pyarrow"):
+            return data.slice(start, stop - start)
+        if module.startswith("pandas"):
+            return data.iloc[start:stop]
+        if module.startswith("polars"):
+            return data.slice(start, stop - start)
+        return data[start:stop]
 
     def store_durable_one(self, data: dict) -> None:
         """

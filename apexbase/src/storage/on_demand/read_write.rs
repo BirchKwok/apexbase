@@ -7252,6 +7252,15 @@ impl OnDemandStorage {
         // and the header) used to interleave with it and publish the older
         // footer — resurrecting deleted rows and orphaning the new Row Group.
         let _rewrite_guard = crate::storage::table_save_lock::rewrite_lock(&self.path);
+        // A large append keeps the whole-table statistics usable by merging the
+        // new batch into the sidecar it drops below; the merged file is written
+        // only after the new header is published. Small appends stay drop-only
+        // (the sidecar is rebuilt by the first scalar aggregate that needs it).
+        let sidecar_to_merge = if new_ids.len() >= Self::STATS_MERGE_MIN_ROWS {
+            self.try_read_col_stats_sidecar()
+        } else {
+            None
+        };
         let header = self.header.read();
         if !supported_file_version(header.version) || header.footer_offset == 0 {
             return Err(err_data("write_row_group_to_disk requires V4 format file"));
@@ -7533,6 +7542,13 @@ impl OnDemandStorage {
         self.persisted_row_count
             .store(new_persisted, Ordering::SeqCst);
 
+        // Republish the column statistics now that the header describes the new
+        // rows: the sidecar was deleted above, so the merged file always matches
+        // the committed row count.
+        if let Some(existing) = sidecar_to_merge {
+            self.merge_col_stats_sidecar(existing, &footer.schema, new_columns, new_nulls);
+        }
+
         // Keep this storage instance coherent when it stays warm in the insert cache.
         // Without this, a cached V4 footer from before the append can point at the
         // overwritten old-footer bytes, and later readers/deleters may interpret row data
@@ -7690,6 +7706,13 @@ impl OnDemandStorage {
     /// and keeps the larger adaptive groups.
     const COMPRESSED_ROW_GROUP_SIZE: u32 = 4_096;
 
+    /// Appends at or above this many rows update the column-statistics sidecar
+    /// instead of dropping it. Bulk stores append in whole-batch chunks, so a
+    /// large load keeps the sidecar that the aggregate fast path (and the
+    /// sparse-delete correction) reads; point inserts stay drop-only because
+    /// rewriting a sidecar per row would add syscalls to the insert path.
+    const STATS_MERGE_MIN_ROWS: usize = 4_096;
+
     /// Choose the on-disk row-group size for new data.
     fn compute_adaptive_row_group_size(
         schema: &OnDemandSchema,
@@ -7784,8 +7807,17 @@ impl OnDemandStorage {
         }
     }
 
-    fn write_col_stats_sidecar(&self, schema: &OnDemandSchema, columns: &[ColumnData]) {
-        let nulls = self.nulls.read();
+    /// Column statistics for `columns`, the values the sidecar stores per column.
+    ///
+    /// `nulls` uses the storage null bitmap convention (bit=1 means NULL) and is
+    /// positional with `columns`.
+    #[cold]
+    #[inline(never)]
+    fn column_stats_map(
+        schema: &OnDemandSchema,
+        columns: &[ColumnData],
+        nulls: &[Vec<u8>],
+    ) -> HashMap<String, (i64, f64, f64, f64, bool)> {
         // Helper: bit=1 means NULL
         #[inline]
         fn is_null_at(bm: &[u8], i: usize) -> bool {
@@ -7793,9 +7825,7 @@ impl OnDemandStorage {
             let bit = i % 8;
             b < bm.len() && (bm[b] >> bit) & 1 == 1
         }
-        let mut buf: Vec<u8> = Vec::with_capacity(512);
-        buf.extend_from_slice(b"APEXSTAT");
-        let mut entries: Vec<(String, i64, f64, f64, f64, bool)> = Vec::new();
+        let mut entries: HashMap<String, (i64, f64, f64, f64, bool)> = HashMap::new();
         for (ci, (name, ctype)) in schema.columns.iter().enumerate() {
             let col = match columns.get(ci) {
                 Some(c) => c,
@@ -7832,7 +7862,7 @@ impl OnDemandStorage {
                         }
                     }
                     if cnt > 0 {
-                        entries.push((name.clone(), cnt, s as f64, mn as f64, mx as f64, true));
+                        entries.insert(name.clone(), (cnt, s as f64, mn as f64, mx as f64, true));
                     }
                 }
                 (ColumnType::Float64 | ColumnType::Float32, ColumnData::Float64(vals))
@@ -7854,27 +7884,71 @@ impl OnDemandStorage {
                         }
                     }
                     if cnt > 0 {
-                        entries.push((name.clone(), cnt, s, mn, mx, false));
+                        entries.insert(name.clone(), (cnt, s, mn, mx, false));
                     }
                 }
                 _ => {}
             }
         }
-        if entries.is_empty() {
+        entries
+    }
+
+    fn write_col_stats_sidecar(&self, schema: &OnDemandSchema, columns: &[ColumnData]) {
+        let nulls = self.nulls.read();
+        let stats = Self::column_stats_map(schema, columns, &nulls);
+        drop(nulls);
+        if stats.is_empty() {
             return;
         }
-        buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-        for (name, count, sum, min, max, is_int) in &entries {
-            let nb = name.as_bytes();
-            buf.extend_from_slice(&(nb.len() as u16).to_le_bytes());
-            buf.extend_from_slice(nb);
-            buf.extend_from_slice(&count.to_le_bytes());
-            buf.extend_from_slice(&sum.to_bits().to_le_bytes());
-            buf.extend_from_slice(&min.to_bits().to_le_bytes());
-            buf.extend_from_slice(&max.to_bits().to_le_bytes());
-            buf.push(*is_int as u8);
+        let _ = self.write_col_stats_map_sidecar(schema, &stats);
+    }
+
+    /// Merge a large append into the whole-table column-statistics sidecar.
+    ///
+    /// Row appends are additive, so the sidecar can be updated instead of
+    /// dropped: counts and sums add, minimums/maximums widen and the integer
+    /// flag survives only when both sides are integers. The caller deletes the
+    /// sidecar before the new row group is published and calls this after the
+    /// new header is committed, so a concurrent reader either sees no sidecar
+    /// (slow but exact) or the merged one that matches the committed rows.
+    ///
+    /// Only large batches take this path (see [`Self::STATS_MERGE_MIN_ROWS`]):
+    /// re-reading and rewriting the sidecar on every point insert would add
+    /// syscalls to a path that must stay cheap.
+    #[cold]
+    #[inline(never)]
+    fn merge_col_stats_sidecar(
+        &self,
+        mut existing: HashMap<String, (i64, f64, f64, f64, bool)>,
+        schema: &OnDemandSchema,
+        columns: &[ColumnData],
+        nulls: &[Vec<u8>],
+    ) {
+        let incoming = Self::column_stats_map(schema, columns, nulls);
+        // A column set mismatch means the sidecar cannot describe the new
+        // physical rows (schema evolution or an unsupported type): stale
+        // statistics are worse than none, so drop it.
+        if incoming.is_empty()
+            || incoming.len() != existing.len()
+            || incoming.keys().any(|name| !existing.contains_key(name))
+        {
+            let _ = self.delete_col_stats_sidecar();
+            return;
         }
-        let _ = std::fs::write(self.stats_sidecar_path(), &buf);
+        for (name, (count, sum, min, max, is_int)) in incoming {
+            if let Some(entry) = existing.get_mut(&name) {
+                entry.0 = entry.0.saturating_add(count);
+                entry.1 += sum;
+                if min < entry.2 {
+                    entry.2 = min;
+                }
+                if max > entry.3 {
+                    entry.3 = max;
+                }
+                entry.4 = entry.4 && is_int;
+            }
+        }
+        let _ = self.write_col_stats_map_sidecar(schema, &existing);
     }
 
     pub(super) fn write_col_stats_map_sidecar(

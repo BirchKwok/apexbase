@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "apexbase"
-version = "2.1.1"
+version = "2.1.2"
 description = "High-performance HTAP embedded database with Rust core and Python API"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -36,7 +36,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=7.0.0", "maturin>=1.9.0"]
+dev = ["pytest>=7.0.0", "maturin>=1.9.0", "psutil>=5.9"]
 docs = [
     "mkdocs>=1.6,<2.0",
     "mkdocs-material>=9.6,<10.0",

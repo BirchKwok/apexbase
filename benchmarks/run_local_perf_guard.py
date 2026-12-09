@@ -229,6 +229,11 @@ def benchmark_arguments(
         # ignores them), so this cannot mask a timing regression. The single-metric
         # recheck skips it: it only needs the wall-clock, and the RSS sampling adds noise.
         command.append("--memory")
+    if script.name == "bench_vs_sqlite_duckdb.py":
+        # The timing gate must not pay for the engine-isolated memory comparison's
+        # extra subprocesses (one fresh process per engine/workload). That section
+        # is validated by its dedicated tests instead.
+        command.append("--skip-memory-comparison")
     command += ["--output", output]
     if mode == "full" and not qps_only and not quant_only and not width_only \
             and not string_zones_only and not htap_only and not wide_only \

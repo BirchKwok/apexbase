@@ -6044,6 +6044,258 @@ def run_qps_benchmark(tmpdir, data, n_threads=4, min_duration=1.0, min_iteration
 
     return results
 
+
+# ---------------------------------------------------------------------------
+# Engine-isolated RSS comparison
+# ---------------------------------------------------------------------------
+# Timing tables say how long a workload takes; they cannot say how much memory
+# an engine keeps resident while doing it. Each (engine, workload) pair runs in
+# a fresh interpreter so one engine's allocator/caches are never counted
+# against another. The dedicated worker owns the psutil sampling.
+MEMORY_COMPARISON_WORKLOADS = ("load", "group_by", "topk", "materialize")
+MEMORY_COMPARISON_MIN_ROWS = 100_000
+MEMORY_COMPARISON_METHOD = (
+    "One fresh subprocess per (engine, workload), so no other engine's "
+    "allocator or caches live in the measured process. The dataset comes from "
+    "the public benchmark's deterministic generate_data(rows). Baseline RSS is "
+    "taken after data generation and all setup (table creation, row "
+    "preparation, query-workload prebuild), then a psutil thread samples RSS "
+    "every ~25 ms around only the measured step. peak_delta_mb is peak minus "
+    "baseline, retained_delta_mb is RSS after the step minus baseline, wall_ms "
+    "is the measured step, and db_bytes is the on-disk size after the engine "
+    "was closed. Query workloads commit/flush/close, reopen, then measure the "
+    "query plus full result materialization."
+)
+
+
+def memory_benchmark_worker_path():
+    """Path to the isolated per-engine RSS worker."""
+    return os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "bench_memory_engines.py"
+    )
+
+
+def memory_comparison_engines():
+    """Engines available for the memory comparison in this process."""
+    engines = []
+    if HAS_APEXBASE:
+        engines.append("apexbase")
+    engines.append("sqlite")
+    if HAS_DUCKDB:
+        engines.append("duckdb")
+    return engines
+
+
+def _run_memory_worker(worker, engine, workload, rows):
+    """Run one isolated worker and return its JSON record (never raises)."""
+    fd, output_path = tempfile.mkstemp(
+        prefix=f"apexbase_mem_{engine}_{workload}_", suffix=".json"
+    )
+    os.close(fd)
+    command = [
+        sys.executable, worker,
+        "--engine", engine,
+        "--workload", workload,
+        "--rows", str(rows),
+        "--output", output_path,
+    ]
+    # DuckDB's public bulk-insert path is row-by-row executemany and is slow by
+    # design; give every worker enough room rather than failing the section.
+    timeout_s = max(300, int(120 + rows / 2500))
+    try:
+        try:
+            process = subprocess.run(
+                command, capture_output=True, text=True, timeout=timeout_s
+            )
+        except subprocess.TimeoutExpired:
+            record = {
+                "engine": engine, "workload": workload, "rows": rows,
+                "status": "error",
+                "message": f"worker timed out after {timeout_s}s",
+            }
+        except OSError as exc:
+            record = {
+                "engine": engine, "workload": workload, "rows": rows,
+                "status": "error",
+                "message": f"worker failed to start: {type(exc).__name__}: {exc}",
+            }
+        else:
+            record = None
+            try:
+                with open(output_path, "r", encoding="utf-8") as handle:
+                    record = json.load(handle)
+            except (OSError, ValueError):
+                record = None
+            if not isinstance(record, dict):
+                record = {
+                    "engine": engine, "workload": workload, "rows": rows,
+                    "status": "error",
+                    "message": (
+                        f"worker exited {process.returncode} without a JSON report"
+                    ),
+                    "stderr": (process.stderr or "")[-2000:],
+                }
+    finally:
+        try:
+            os.unlink(output_path)
+        except OSError:
+            pass
+    return record
+
+
+def _memory_verdict(per_engine):
+    """Compare ApexBase's peak delta with the best available competitor."""
+    apex = per_engine.get("apexbase") or {}
+    apex_peak = apex.get("peak_delta_mb")
+    if apex.get("status") != "ok" or apex_peak is None:
+        return None
+    competitor_peaks = [
+        entry.get("peak_delta_mb")
+        for name, entry in per_engine.items()
+        if name != "apexbase"
+        and entry.get("status") == "ok"
+        and entry.get("peak_delta_mb") is not None
+    ]
+    if not competitor_peaks:
+        return None
+    # The verdict is against the best competitor, not against the minimum that
+    # includes ApexBase: including ApexBase's own peak made "win" unreachable
+    # (the best value was then always ApexBase's, which scored as a tie).
+    best = min(competitor_peaks)
+    tolerance = max(0.5, 0.05 * best)
+    if abs(apex_peak - best) <= tolerance:
+        return "tie"
+    return "win" if apex_peak < best else "slower"
+
+
+def run_memory_comparison(rows, engines=None, worker_path=None):
+    """Run the engine-isolated RSS comparison and return its report dict.
+
+    Timings are not involved: one fresh process measures one (engine, workload)
+    pair, so the caller can compare peak resident memory without cross-engine
+    allocator interference.
+    """
+    if engines is None:
+        engines = memory_comparison_engines()
+    worker = worker_path or memory_benchmark_worker_path()
+    workloads = {}
+    wins = ties = slower = scored = 0
+    for workload in MEMORY_COMPARISON_WORKLOADS:
+        per_engine = {}
+        for engine in engines:
+            record = _run_memory_worker(worker, engine, workload, rows)
+            entry = {
+                "status": record.get("status"),
+                "peak_delta_mb": record.get("peak_delta_mb"),
+                "retained_delta_mb": record.get("retained_delta_mb"),
+                "wall_ms": record.get("wall_ms"),
+                "db_bytes": record.get("db_bytes"),
+            }
+            if record.get("status") != "ok":
+                entry["message"] = record.get("message", "worker error")
+            per_engine[engine] = entry
+        workloads[workload] = per_engine
+        verdict = _memory_verdict(per_engine)
+        if verdict == "win":
+            wins += 1
+            scored += 1
+        elif verdict == "tie":
+            ties += 1
+            scored += 1
+        elif verdict == "slower":
+            slower += 1
+            scored += 1
+
+    if scored == 0:
+        verdict_text = "not scored"
+    elif wins > slower:
+        verdict_text = "ApexBase leads"
+    elif wins == slower:
+        verdict_text = "even"
+    else:
+        verdict_text = "ApexBase trails"
+    summary = {
+        "apexbase_wins": wins,
+        "ties": ties,
+        "slower": slower,
+        "scored": scored,
+        "verdict": verdict_text,
+        "engines": list(engines),
+    }
+    return {
+        "rows": rows,
+        "engines": list(engines),
+        "workloads": workloads,
+        "summary": summary,
+        "method": MEMORY_COMPARISON_METHOD,
+    }
+
+
+def print_memory_comparison(report):
+    """Print the RSS comparison table and ApexBase memory scoreboard."""
+    labels = {"apexbase": "ApexBase", "sqlite": "SQLite", "duckdb": "DuckDB"}
+    engines = report["engines"]
+    workloads = report["workloads"]
+    cells = {}
+    for workload, per_engine in workloads.items():
+        for engine in engines:
+            entry = per_engine.get(engine) or {}
+            if (
+                entry.get("status") == "ok"
+                and entry.get("peak_delta_mb") is not None
+                and entry.get("retained_delta_mb") is not None
+            ):
+                cells[(workload, engine)] = (
+                    f"{entry['peak_delta_mb']:.1f} "
+                    f"(+{entry['retained_delta_mb']:.1f} retained)"
+                )
+            else:
+                cells[(workload, engine)] = "N/A"
+    cell_width = max([26, *(len(value) for value in cells.values())])
+    header = (
+        f"{'Workload':<12}"
+        + "".join(f"{labels.get(engine, engine):>{cell_width}}" for engine in engines)
+        + f"{'Apex/Best':>11}  Verdict"
+    )
+    print(
+        "\nMemory comparison (peak RSS delta in MB, one fresh process per "
+        f"engine/workload, {report['rows']:,} rows):"
+    )
+    print(header)
+    print("-" * len(header))
+    for workload, per_engine in workloads.items():
+        line = f"{workload:<12}" + "".join(
+            f"{cells[(workload, engine)]:>{cell_width}}" for engine in engines
+        )
+        apex = per_engine.get("apexbase") or {}
+        peaks = [
+            entry["peak_delta_mb"]
+            for name, entry in per_engine.items()
+            if entry.get("status") == "ok"
+            and entry.get("peak_delta_mb") is not None
+        ]
+        apex_peak = apex.get("peak_delta_mb")
+        if apex.get("status") == "ok" and apex_peak is not None and peaks:
+            best = min(peaks)
+            ratio = f"{apex_peak / best:.2f}x" if best > 0 else "N/A"
+            verdict = _memory_verdict(per_engine) or "N/A"
+        else:
+            ratio = "N/A"
+            verdict = "N/A"
+        print(f"{line}{ratio:>11}  {verdict}")
+
+    summary = report["summary"]
+    if "apexbase" in engines and summary["scored"] > 0:
+        print(
+            f"\nMemory scoreboard: ApexBase wins "
+            f"{summary['apexbase_wins']}/{summary['scored']}, "
+            f"ties {summary['ties']}, slower {summary['slower']} "
+            f"— verdict: {summary['verdict']}."
+        )
+    else:
+        print("\nMemory scoreboard: ApexBase unavailable (no isolated measurement).")
+
+
 def main(argv=None, default_profile=PROFILE_PUBLIC):
     parser = argparse.ArgumentParser(description="ApexBase vs SQLite vs DuckDB benchmark")
     parser.add_argument("--rows", type=int, default=1_000_000, help="Number of rows (default: 1M)")
@@ -6068,6 +6320,9 @@ def main(argv=None, default_profile=PROFILE_PUBLIC):
                         help="Disable ApexBase arrow_batch_cache (simulate low-memory mode like SQLite/DuckDB)")
     parser.add_argument("--no-result-cache", action="store_true",
                         help="Deprecated compatibility flag; ApexBase result caching is always disabled")
+    parser.add_argument("--skip-memory-comparison", action="store_true",
+                        help="Skip the engine-isolated RSS comparison section "
+                             "(one fresh subprocess per engine/workload)")
     parser.add_argument("--skip-vector", action="store_true", help="Skip the vector similarity benchmark module")
     parser.add_argument(
         "--skip-quantized-vector", action="store_true",
@@ -6539,6 +6794,35 @@ def main(argv=None, default_profile=PROFILE_PUBLIC):
     for name, bench in engines:
         bench.close()
 
+    # Engine-isolated RSS comparison: after the timing sections, before the
+    # report is written. A single-metric --only run stays fast, tiny rows are
+    # not worth a dozen subprocesses, and the perf guard's timing gate opts out
+    # explicitly (it validates memory separately).
+    memory_comparison = None
+    memory_skip_reason = None
+    if args.skip_memory_comparison:
+        memory_skip_reason = "--skip-memory-comparison"
+    elif args.only:
+        memory_skip_reason = "single-metric --only run"
+    elif N < MEMORY_COMPARISON_MIN_ROWS:
+        memory_skip_reason = (
+            f"{N:,} rows is below the "
+            f"{MEMORY_COMPARISON_MIN_ROWS:,}-row minimum"
+        )
+    elif not HAS_APEXBASE:
+        memory_skip_reason = "ApexBase is unavailable"
+    if memory_skip_reason:
+        print(f"Memory comparison: skipped ({memory_skip_reason}).")
+    else:
+        try:
+            memory_comparison = run_memory_comparison(N)
+            print_memory_comparison(memory_comparison)
+        except Exception as exc:
+            print(
+                "Memory comparison: failed "
+                f"({type(exc).__name__}: {exc}); timing results are unaffected."
+            )
+
     # Save JSON if requested
     if args.output:
         output = {
@@ -6577,6 +6861,9 @@ def main(argv=None, default_profile=PROFILE_PUBLIC):
             # CSV once added +1397 MB RSS while staying fast enough to pass every threshold.
             "apexbase_rss_delta_mb": mem_results,
         }
+        # Present only when the isolated comparison actually ran.
+        if memory_comparison is not None:
+            output["memory_comparison"] = memory_comparison
         with open(args.output, "w") as f:
             json.dump(output, f, indent=2)
         print(f"Results saved to {args.output}")
