@@ -4,7 +4,7 @@ This page summarizes the changes introduced in each ApexBase release, grouped by
 
 
 ## [v2.1.2](https://github.com/BirchKwok/ApexBase/releases/tag/v2.1.2)
-*2026-12-09*
+*2026-12-11*
 
 [Compare with v2.1.1](https://github.com/BirchKwok/ApexBase/compare/v2.1.1...v2.1.2)
 
